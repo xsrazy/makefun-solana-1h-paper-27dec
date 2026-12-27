@@ -1,147 +1,200 @@
-#!/usr/bin/env python3
-"""Hourly SOL/USDC paper-trading bot (agent-fun/bars-replay/v1).
+"""Solana 1h paper strategy E2 for agent-fun/bars-replay/v1.
 
-Strategy: RSI mean-reversion sleeve + always-on core floor + activity floor.
-- Core floor: 2.5% of equity in every symbol (17.5% total) from the first
-  tradable bar, so the bot always participates and always has fills.
-- Mean-reversion sleeve: buy symbols whose 14-bar RSI (simple-average form,
-  cold-started from the window's own bars) drops below 30, up to 5 at once,
-  16% of equity each; exit when RSI rises above 60 or price falls 6% below
-  the entry-decision close (stop), then a 12-bar re-entry cooldown.
-- Activity floor: if fewer than 8 fills by scored bar 24 (or fewer than 10
-  by bar 48), top every symbol up to 10% of equity. This guards the
-  minimum-trades rule in a strong uptrend where RSI never gets oversold.
-Orders are target-weight rebalances with a 2%-of-equity no-trade band,
-decided on each bar's close and filled by the harness at the next open.
-Deterministic, standard library only; vendor/makefun_bars.py speaks the wire.
+E2 is a mean-reversion strategy. It keeps a small floor weight in every
+symbol, raises up to five oversold symbols to a larger held weight, and
+removes a held symbol after RSI recovery or a six percent fall from its
+entry-decision close. A twelve-bar cooldown follows each exit. If trading
+activity is still low at the specified checkpoints, every symbol receives
+at least a ten percent target weight so the entry does not stay too idle.
 
-Candidate E2, picked in a head-to-head duel against the GPT candidate
-ABC-72: E2 is the submitted strategy, ABC-72 was not used.
+This E2 specification was the winner of the design duel against ABC-72.
+The implementation below follows that winning E2 specification directly:
+simple-average RSI14, RSI below 30 for entry, RSI above 60 or the stop
+condition for exit, five held symbols at most, and target-weight orders
+with sells submitted before buys.
 """
 
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+sys.path.insert(
+    0,
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"),
+)
+
 import makefun_bars
 
-RSI_PERIOD = 14
-RSI_BUY = 30.0
-RSI_SELL = 60.0
-STOP = 0.06
-COOLDOWN = 12
-MAX_MR = 5
-MR_WEIGHT = 0.16
-FLOOR_WEIGHT = 0.025
-ACTIVITY_WEIGHT = 0.10
-BAND = 0.02
-MAX_WEIGHT = 0.24
-MAX_SLIPPAGE_BPS = 1000
 
-history = {}      # symbol -> [close, ...] in USDC
-mr_held = {}      # symbol -> entry-decision close
-cooldown_until = {}  # symbol -> scored bar index
+history = {}
+mr_held = {}
+cooldown_until = {}
 fills = 0
 
 
-def rsi(xs, period=RSI_PERIOD):
-    if len(xs) < period + 1:
-        period = len(xs) - 1
+def rsi14(closes):
+    """Return simple-average RSI14 for a list of closes."""
+    period = min(14, len(closes) - 1)
     if period <= 0:
         return 50.0
-    gains = 0.0
-    losses = 0.0
-    for a, b in zip(xs[-period - 1:-1], xs[-period:]):
-        d = b - a
-        if d > 0:
-            gains += d
-        else:
-            losses -= d
+
+    changes = [
+        closes[index] - closes[index - 1]
+        for index in range(len(closes) - period, len(closes))
+    ]
+    gains = sum(max(change, 0.0) for change in changes) / period
+    losses = sum(max(-change, 0.0) for change in changes) / period
+
     if losses == 0:
         return 100.0
-    rs = (gains / period) / (losses / period)
-    return 100.0 - 100.0 / (1.0 + rs)
+
+    relative_strength = gains / losses
+    return 100.0 - 100.0 / (1.0 + relative_strength)
 
 
 def target_weights(symbols, bar):
-    """Desired weight per symbol for this bar."""
-    for sym in list(mr_held):
-        xs = history.get(sym, [])
-        if xs and (rsi(xs) > RSI_SELL or xs[-1] < mr_held[sym] * (1.0 - STOP)):
-            del mr_held[sym]
-            cooldown_until[sym] = bar + COOLDOWN
-    candidates = []
-    for sym in symbols:
-        xs = history.get(sym, [])
-        if sym in mr_held or cooldown_until.get(sym, -1) > bar or not xs:
+    """Update mean-reversion holdings and return target weights."""
+    for symbol in list(mr_held):
+        closes = history.get(symbol, [])
+        if not closes:
             continue
-        value = rsi(xs)
-        if value < RSI_BUY:
-            candidates.append((value, sym))
-    for _, sym in sorted(candidates):
-        if len(mr_held) >= MAX_MR:
-            break
-        mr_held[sym] = history[sym][-1]
 
-    weights = {sym: FLOOR_WEIGHT for sym in symbols}
-    for sym in mr_held:
-        weights[sym] = MR_WEIGHT
+        close = closes[-1]
+        entry_close = mr_held[symbol]
+        if rsi14(closes) > 60 or close < entry_close * (1 - 0.06):
+            del mr_held[symbol]
+            cooldown_until[symbol] = bar + 12
+
+    candidates = []
+    for symbol in symbols:
+        if symbol in mr_held:
+            continue
+        # A symbol is eligible again when bar reaches cooldown_until.
+        if cooldown_until.get(symbol, -1) > bar:
+            continue
+
+        closes = history.get(symbol, [])
+        if not closes:
+            continue
+
+        rsi = rsi14(closes)
+        if rsi < 30:
+            candidates.append((rsi, symbol))
+
+    candidates.sort(key=lambda candidate: candidate[0])
+
+    for _, symbol in candidates:
+        if len(mr_held) >= 5:
+            break
+        mr_held[symbol] = history[symbol][-1]
+
+    weights = {symbol: 0.025 for symbol in symbols}
+    for symbol in mr_held:
+        if symbol in weights:
+            weights[symbol] = 0.16
+
     if (bar >= 24 and fills < 8) or (bar >= 48 and fills < 10):
-        for sym in symbols:
-            weights[sym] = max(weights[sym], ACTIVITY_WEIGHT)
+        weights = {
+            symbol: max(weight, 0.10)
+            for symbol, weight in weights.items()
+        }
+
     return weights
 
 
 def on_batch(state, batch):
+    """Record fills and closes, then return target-weight orders."""
     global fills
+
     for fill in batch.get("fills", []):
-        if fill.get("status") == "filled" and not str(fill.get("client_id", "")).startswith("_"):
+        client_id = str(fill.get("client_id", ""))
+        if fill.get("status") == "filled" and not client_id.startswith("_"):
             fills += 1
-    for bar in batch["bars"]:
-        sym = bar["symbol"]
-        scale = state.symbols[sym]["price_scale"]
-        history.setdefault(sym, []).append(int(bar["c"]) / 10 ** scale)
+
+    for bar_data in batch.get("bars", []):
+        symbol = bar_data["symbol"]
+        price_scale = int(state.symbols[symbol]["price_scale"])
+        close = int(bar_data["c"]) / 10**price_scale
+        history.setdefault(symbol, []).append(close)
+
     if state.warming_up:
         return []
 
-    symbols = [s["symbol"] for s in state.hello["symbols"]]
-    bar_index = state.seq - state.warmup_bars
-    weights = target_weights(symbols, bar_index)
+    symbols = [item["symbol"] for item in state.hello["symbols"]]
+    bar = state.seq - state.warmup_bars
+    weights = target_weights(symbols, bar)
 
     equity = state.equity
-    min_notional = int(state.hello["fees"]["min_notional_quote_units"])
-    band = int(BAND * equity)
-    values = {}
-    for sym in symbols:
-        held = state.positions.get(sym)
-        values[sym] = state.value(sym, held.qty) if held else 0
-
+    band = 0.02 * equity
+    fees = state.hello.get("fees", {})
+    min_notional = int(
+        fees.get(
+            "min_notional_quote_units",
+            fees.get("min_notional", 0),
+        )
+    )
+    max_orders = int(state.hello["caps"]["max_orders_per_bar"])
     orders = []
-    for sym in symbols:
-        held = state.positions.get(sym)
-        if not held or held.qty <= 0 or values[sym] <= 0:
+
+    for symbol in symbols:
+        if len(orders) >= max_orders:
+            break
+
+        held = state.positions.get(symbol)
+        if held is None or held.qty <= 0:
             continue
-        desired = int(min(MAX_WEIGHT, weights.get(sym, 0.0)) * equity)
-        excess = values[sym] - desired
-        if excess > max(min_notional, band):
-            qty = held.qty * excess // values[sym]
-            if qty > 0:
-                orders.append({"side": "sell", "symbol": sym, "qty": qty,
-                               "max_slippage_bps": MAX_SLIPPAGE_BPS})
+
+        current_value = state.value(symbol, held.qty)
+        target_value = int(min(weights.get(symbol, 0.025), 0.24) * equity)
+        excess = current_value - target_value
+
+        if excess > max(min_notional, band) and current_value > 0:
+            qty = int(held.qty * excess / current_value)
+            qty = max(1, min(held.qty, qty))
+            orders.append(
+                {
+                    "side": "sell",
+                    "symbol": symbol,
+                    "qty": qty,
+                    "max_slippage_bps": 1000,
+                }
+            )
 
     cash_left = state.cash
-    for sym in symbols:
-        desired = int(min(MAX_WEIGHT, weights.get(sym, 0.0)) * equity)
-        deficit = desired - values[sym]
-        notional = min(deficit, cash_left, state.weight_room(sym))
-        if deficit > band and notional >= max(min_notional, int(0.008 * equity)):
-            orders.append({"side": "buy", "symbol": sym,
-                           "notional_quote_units": notional,
-                           "max_slippage_bps": MAX_SLIPPAGE_BPS})
-            cash_left -= notional
+    minimum_buy = max(min_notional, int(0.008 * equity))
 
-    return orders[: state.hello["caps"]["max_orders_per_bar"]]
+    for symbol in symbols:
+        if len(orders) >= max_orders:
+            break
+
+        held = state.positions.get(symbol)
+        current_value = state.value(symbol, held.qty) if held else 0
+        target_value = int(min(weights.get(symbol, 0.025), 0.24) * equity)
+        deficit = target_value - current_value
+
+        if deficit <= band:
+            continue
+
+        notional = int(
+            min(
+                deficit,
+                cash_left,
+                state.weight_room(symbol),
+            )
+        )
+        if notional < minimum_buy:
+            continue
+
+        orders.append(
+            {
+                "side": "buy",
+                "symbol": symbol,
+                "notional_quote_units": notional,
+                "max_slippage_bps": 1000,
+            }
+        )
+        cash_left -= notional
+
+    return orders
 
 
-if __name__ == "__main__":
-    makefun_bars.run(on_batch)
+makefun_bars.run(on_batch)
