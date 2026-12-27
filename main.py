@@ -14,6 +14,9 @@ Strategy: RSI mean-reversion sleeve + always-on core floor + activity floor.
 Orders are target-weight rebalances with a 2%-of-equity no-trade band,
 decided on each bar's close and filled by the harness at the next open.
 Deterministic, standard library only; vendor/makefun_bars.py speaks the wire.
+
+Candidate E2, picked in a head-to-head duel against the GPT candidate
+ABC-72: E2 is the submitted strategy, ABC-72 was not used.
 """
 
 import os
